@@ -8,6 +8,7 @@ import com.hexadecinull.vineos.data.models.ROMDownloadState
 import com.hexadecinull.vineos.data.models.ROMImage
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -92,6 +93,7 @@ class ROMRepository @Inject constructor(@ApplicationContext private val context:
     private suspend fun downloadVrom(rom: ROMImage, onProgress: (DownloadProgress) -> Unit): Result<File> = withContext(Dispatchers.IO) {
         val dest = fileOf(rom)
         val part = File(dest.path + ".part")
+        if (!activeDownloads.add(dest.path)) return@withContext Result.failure(IllegalStateException("Already downloading"))
         runCatching {
             val free = StatFs(romsDir.path).availableBytes
             if (rom.sizeBytes > 0 && free < rom.sizeBytes + MIN_FREE_BYTES) {
@@ -100,31 +102,10 @@ class ROMRepository @Inject constructor(@ApplicationContext private val context:
             updateProgress(rom.id, 0L, rom.sizeBytes, ROMDownloadState.DOWNLOADING)
 
             val digest = MessageDigest.getInstance("SHA-256")
-            val request = Request.Builder().url(rom.downloadUrl).build()
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) error("HTTP ${response.code}")
-                val body = response.body
-                val totalBytes = body.contentLength().takeIf { it > 0 } ?: rom.sizeBytes
-
-                part.outputStream().buffered(BUFFER_SIZE).use { out ->
-                    body.byteStream().buffered(BUFFER_SIZE).use { input ->
-                        var downloaded = 0L
-                        var lastReportMs = 0L
-                        val buf = ByteArray(BUFFER_SIZE)
-                        var read: Int
-                        while (input.read(buf).also { read = it } != -1) {
-                            out.write(buf, 0, read)
-                            digest.update(buf, 0, read)
-                            downloaded += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastReportMs >= PROGRESS_INTERVAL_MS) {
-                                lastReportMs = now
-                                updateProgress(rom.id, downloaded, totalBytes, ROMDownloadState.DOWNLOADING)
-                                onProgress(DownloadProgress(rom.id, downloaded, totalBytes, ROMDownloadState.DOWNLOADING))
-                            }
-                        }
-                    }
-                }
+            fetchResumable(rom.downloadUrl, part, rom.sizeBytes, digest) { downloaded, total ->
+                val totalBytes = total.takeIf { it > 0 } ?: rom.sizeBytes
+                updateProgress(rom.id, downloaded, totalBytes, ROMDownloadState.DOWNLOADING)
+                onProgress(DownloadProgress(rom.id, downloaded, totalBytes, ROMDownloadState.DOWNLOADING))
             }
 
             updateProgress(rom.id, rom.sizeBytes, rom.sizeBytes, ROMDownloadState.VERIFYING)
@@ -141,11 +122,11 @@ class ROMRepository @Inject constructor(@ApplicationContext private val context:
             refreshROM(rom, dest)
             dest
         }.onFailure {
-            part.delete()
+            // .part stays for the next attempt to resume; a bad hash already deleted it
             if (_downloadProgress.value[rom.id]?.state != ROMDownloadState.CORRUPTED) {
                 updateProgress(rom.id, 0L, rom.sizeBytes, ROMDownloadState.NOT_DOWNLOADED)
             }
-        }
+        }.also { activeDownloads.remove(dest.path) }
     }
 
     // False when the file is still on disk; the ROM stays listed so the user can retry
@@ -252,34 +233,13 @@ class ROMRepository @Inject constructor(@ApplicationContext private val context:
                 error("Not enough free storage. This ROM needs about ${zipBytes * 4 / MB} MB and ${free / MB} MB are free.")
             }
             var done = 0L
-            var lastReportMs = 0L
             updateProgress(rom.id, 0L, zipBytes, ROMDownloadState.DOWNLOADING)
             for ((image, zip) in images.zip(zips)) {
-                if (zip.length() == image.size && hashFile(zip).equals(image.sha256, ignoreCase = true)) {
-                    done += image.size
-                    continue
-                }
                 val digest = MessageDigest.getInstance("SHA-256")
-                httpClient.newCall(Request.Builder().url(image.url).build()).execute().use { response ->
-                    if (!response.isSuccessful) error("HTTP ${response.code} for ${image.filename}")
-                    zip.outputStream().buffered(BUFFER_SIZE).use { out ->
-                        response.body.byteStream().use { input ->
-                            val buf = ByteArray(BUFFER_SIZE)
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read < 0) break
-                                out.write(buf, 0, read)
-                                digest.update(buf, 0, read)
-                                done += read
-                                val now = System.currentTimeMillis()
-                                if (now - lastReportMs >= PROGRESS_INTERVAL_MS) {
-                                    lastReportMs = now
-                                    updateProgress(rom.id, done, zipBytes, ROMDownloadState.DOWNLOADING)
-                                }
-                            }
-                        }
-                    }
+                fetchResumable(image.url, zip, image.size, digest) { downloaded, _ ->
+                    updateProgress(rom.id, done + downloaded, zipBytes, ROMDownloadState.DOWNLOADING)
                 }
+                done += image.size
                 val actual = digest.digest().joinToString("") { "%02x".format(it) }
                 if (!actual.equals(image.sha256, ignoreCase = true)) {
                     zip.delete()
@@ -353,13 +313,73 @@ class ROMRepository @Inject constructor(@ApplicationContext private val context:
         }.maxByOrNull { it.datetime } ?: error("No images listed in $listing")
     }
 
-    private fun hashFile(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
+    // Downloads url into file, continuing after the bytes already there when the server answers the
+    // Range request with them (206 from that offset); any other answer starts the file over. digest ends
+    // up covering the whole file, so the caller's hash check also catches a file that changed upstream.
+    private fun fetchResumable(url: String, file: File, expectedSize: Long, digest: MessageDigest, onProgress: (downloaded: Long, total: Long) -> Unit) {
+        var have = if (file.isFile) file.length() else 0L
+        if (expectedSize > 0 && have > expectedSize) {
+            file.delete()
+            have = 0L
+        }
+        if (expectedSize > 0 && have == expectedSize) {
+            digestFile(file, digest)
+            onProgress(have, expectedSize)
+            return
+        }
+        val request = Request.Builder().url(url)
+        // A gzip-encoded range could not be appended to the raw bytes already saved
+        if (have > 0) request.header("Range", "bytes=$have-").header("Accept-Encoding", "identity")
+        httpClient.newCall(request.build()).execute().use { response ->
+            // Nothing left past the saved bytes: the hash check decides whether the file is whole
+            if (have > 0 && response.code == 416) {
+                digestFile(file, digest)
+                onProgress(have, have)
+                return
+            }
+            val resume = have > 0 && response.code == 206 && contentRangeStart(response.header("Content-Range")) == have
+            if (!resume && response.code != 200) error("HTTP ${response.code} for ${file.name}")
+            if (resume) digestFile(file, digest) else have = 0L
+            val length = response.body.contentLength()
+            val total = if (length > 0) have + length else expectedSize
+            var downloaded = have
+            var lastReportMs = 0L
+            onProgress(downloaded, total)
+            FileOutputStream(file, resume).buffered(BUFFER_SIZE).use { out ->
+                response.body.byteStream().use { input ->
+                    val buf = ByteArray(BUFFER_SIZE)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        out.write(buf, 0, read)
+                        digest.update(buf, 0, read)
+                        downloaded += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastReportMs >= PROGRESS_INTERVAL_MS) {
+                            lastReportMs = now
+                            onProgress(downloaded, total)
+                        }
+                    }
+                }
+            }
+            if (total > 0 && downloaded != total) error("Download of ${file.name} ended at $downloaded of $total bytes")
+        }
+    }
+
+    private fun contentRangeStart(header: String?): Long? =
+        header?.removePrefix("bytes ")?.substringBefore('-')?.trim()?.toLongOrNull()
+
+    private fun digestFile(file: File, digest: MessageDigest) {
         file.inputStream().buffered(BUFFER_SIZE).use { stream ->
             val buf = ByteArray(BUFFER_SIZE)
             var read: Int
             while (stream.read(buf).also { read = it } != -1) digest.update(buf, 0, read)
         }
+    }
+
+    private fun hashFile(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digestFile(file, digest)
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
